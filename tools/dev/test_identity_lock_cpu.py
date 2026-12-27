@@ -26,7 +26,7 @@ sys.path[:0] = [str(ROOT / "tools" / "dev"), str(ROOT / "src" / "niloys")]
 import qwen_avatar.train_emotion_renderer as TR                      # noqa: E402
 from qwen_avatar import identity_check as IC                         # noqa: E402
 from qwen_avatar import refit_identity as RF                         # noqa: E402
-from qwen_avatar.identity_lock import UPPER, IdentityLock, fit_share, upper_of      # noqa: E402
+from qwen_avatar.identity_lock import UPPER, IdentityLock, fit_share, upper_of, usable_cpus      # noqa: E402
 from student.renderer import build                                   # noqa: E402
 from synth_face import template                                      # noqa: E402
 
@@ -141,6 +141,33 @@ serial = [lock(*j) for j in jobs[:8]] * 3
 with ThreadPoolExecutor(6) as ex:
     par = list(ex.map(lambda j: lock(*j), jobs))
 check("a lock shared by 6 threads gives the serial result", all(np.array_equal(a, b) for a, b in zip(serial, par)))
+
+# ---- 5b. the batched version (stage B2, on the GPU) makes the same targets; its flow is under way before the targets are asked for
+shut_o = draw(OTHER, brow_dy=16, crease=True, mouth=0.8, shut=True, bg=(200, 210, 220), light=25)
+four = [(base, other, 1.0, other), (base, other, 0.0, other), (tint.astype(np.uint8), other, 0.4, other), (base, other, 1.0, shut_o)]
+nchw = lambda i: torch.from_numpy(np.stack([f[i] for f in four])).permute(0, 3, 1, 2).float()              # noqa: E731
+want = np.stack([lock(*f) for f in four])
+n_flow, _real_flow = [], lock._flow
+lock._flow = lambda p, q: (n_flow.append(1), _real_flow(p, q))[1]
+with ThreadPoolExecutor(3) as ex:
+    finish = lock.begin(nchw(0), nchw(1), [f[2] for f in four], nchw(3), run=ex.map)
+started = len(n_flow)                                                        # the pool has run dry, finish() was not called yet
+got = finish().permute(0, 2, 3, 1).numpy()
+lock._flow = _real_flow
+d4 = [diff(g, w, slice(None)) for g, w in zip(got, want)]
+check("batch = one by one: angry, happy, a fade, a blink", max(d4) < 0.1 and np.abs(got - want.astype(np.float32)).max() < 25, np.round(d4, 3))
+check("... the flow runs before the targets are asked for", started == 4 == len(n_flow), started)
+with tempfile.TemporaryDirectory() as td:
+    cg, n_cpu = Path(td), usable_cpus("nowhere")
+    (cg / "cpu.max").write_text("150000 100000\n")
+    lim = usable_cpus(td)
+    (cg / "cpu.max").write_text("max 100000\n")
+    free = usable_cpus(td)
+    (cg / "cpu.max").unlink()
+    (cg / "cpu").mkdir()
+    (cg / "cpu" / "cpu.cfs_quota_us").write_text("100000\n")
+    (cg / "cpu" / "cpu.cfs_period_us").write_text("100000\n")
+    check("a container's CPU limit is respected (cgroup v2, none, v1)", (lim, free, usable_cpus(td)) == (min(2, n_cpu), n_cpu, 1), (lim, free, n_cpu))
 
 # ---- 6. the read-out motion -> happy share follows a fade smoothly
 rng = np.random.default_rng(0)

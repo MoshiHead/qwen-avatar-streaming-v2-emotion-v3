@@ -262,8 +262,12 @@ class IdentityTeacher:
     def __init__(self, teacher, base, lock, share: dict, workers: int = 0):
         """base: Teacher of the UNTOUCHED renderer (no blinks, tone_fix); lock: IdentityLock; share: identity_lock.fit_share."""
         from concurrent.futures import ThreadPoolExecutor
+        import cv2
+        from qwen_avatar.identity_lock import usable_cpus
         self.teacher, self.base, self.lock, self.share = teacher, base, lock, share
-        self.pool = ThreadPoolExecutor(workers or max(1, min(12, (os.cpu_count() or 2) - 1)))
+        self.workers = workers or min(13, usable_cpus())
+        cv2.setNumThreads(1)                                 # the pool is the parallelism: one frame per core
+        self.pool = ThreadPoolExecutor(self.workers)
         self.active = set(int(i) for i in (getattr(teacher, "blink_active", None) or []))
 
     def __getattr__(self, name):                             # only called for names this class does not have
@@ -271,8 +275,12 @@ class IdentityTeacher:
             raise AttributeError(name)
         return getattr(self.teacher, name)
 
-    @torch.no_grad()
     def render(self, motion, phase=None):
+        return self.begin(motion, phase)()
+
+    @torch.no_grad()
+    def begin(self, motion, phase=None):
+        """Draws both faces and starts the optical flow on the CPU -> a function that returns render()'s frames."""
         from qwen_avatar.identity_lock import upper_of
         t = self.teacher
         m = motion.to(t.device, torch.float32)
@@ -283,10 +291,9 @@ class IdentityTeacher:
             if bool(shut.any()):
                 x = e.clone()
                 x[shut] = t.render(m[shut.to(m.device)]).to(e)
-        u8 = lambda z: (z.float().clamp(0, 1) * 255).round().byte().permute(0, 2, 3, 1).cpu().numpy()      # noqa: E731
         up = upper_of(m.cpu().numpy(), self.share)
-        out = list(self.pool.map(lambda a: self.lock(a[0], a[1], float(a[2]), a[3]), zip(u8(self.base.render(m)), u8(x), up, u8(e))))
-        return torch.from_numpy(np.stack(out)).to(t.device).permute(0, 3, 1, 2).float() / 255.0
+        done = torch.no_grad()(self.lock.begin(self.base.render(m).to(e) * 255, x * 255, up, e * 255, run=self.pool.map))
+        return lambda: done() / 255.0
 
 
 def identity_teacher(teacher, base_ckpt, ref_path, lm, share, device, imtalker_dir=_IMT):
@@ -1219,6 +1226,11 @@ def main(argv=None):
         share = bank_share(bank)
         teacher = identity_teacher(teacher, a.identity_base, a.ref, ref_lm, share, device, a.imtalker_dir)
         log("identity lock ON: every teacher frame keeps the face of ref.jpeg; only the expression comes from stage A")
+        for _ in range(2):                                   # the first call also loads kernels and buffers
+            t0 = time.time()
+            float(teacher.render(probe[:2 * a.batch + 1].to(device)).sum())
+        log(f"   the {min(len(probe), 2 * a.batch + 1)} teacher frames of one step take {time.time() - t0:.2f} s on {device.type} "
+            f"+ {getattr(teacher, 'workers', 0)} CPU threads (optical flow)")
     guard = (bank["range_lo"], bank["range_hi"])
     log(f"range guard (raw motion, train range + 10 %): |lo| max {float(guard[0].abs().max()):.1f}, "
         f"hi max {float(guard[1].max()):.1f}")
@@ -1286,18 +1298,27 @@ def main(argv=None):
         log(f"resumed from {st_path} at step {step}")
 
     # ---- training loop
-    acc, nacc = {}, 0
-    D.train()
-    while step < a.steps:
-        for gr in opt.param_groups:
-            gr["lr"] = lr_at(step) * gr.get("mult", 1.0)
+    def draw():
+        """One batch: the random state before it, motion, phases, and a function -> teacher frames."""
+        rng = {"rng_torch": torch.get_rng_state(), "rng_py": random.getstate(), "rng_np": np.random.get_state()}
         M, PH, _cats = sampler.batch(a.batch)
         M = torch.cat([M.to(device), ref_x])                              # + the identity anchor: motion of ref.jpeg
         phs = None
         if blink_len > 0:
             phs = torch.cat([PH.to(device), torch.tensor([open_ph], device=device)])
         Mg = torch.max(torch.min(M, guard[1].to(device)), guard[0].to(device))     # the runtime's range guard
-        tgt = teacher.render(Mg, phs)                                      # the SAME guarded motion for both
+        begin = getattr(teacher, "begin", None)
+        return rng, Mg, phs, begin(Mg, phs) if begin else lambda: teacher.render(Mg, phs)
+
+    acc, nacc = {}, 0
+    D.train()
+    ahead = draw() if step < a.steps else None
+    while step < a.steps:
+        for gr in opt.param_groups:
+            gr["lr"] = lr_at(step) * gr.get("mult", 1.0)
+        _, Mg, phs, frames = ahead
+        tgt = frames()                                                     # the SAME guarded motion for both
+        ahead = draw()                                                     # its optical flow runs on the CPU while the GPU trains on this batch
         pred = D(Mg, phs)
         loss, parts = distill_loss(pred, tgt, mask, vgg, a, a.batch, a.anchor_weight)
         opt.zero_grad(set_to_none=True)
@@ -1362,8 +1383,7 @@ def main(argv=None):
             atomic_write_text(out / "eval_history.json", json.dumps(hist, indent=1, default=float))
             atomic_torch_save({"D": D.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "step": step,
                                "bank": want, "hist": hist, "best_pass": best_pass, "best_any": best_any,
-                               "rng_torch": torch.get_rng_state(), "rng_py": random.getstate(),
-                               "rng_np": np.random.get_state(),
+                               **ahead[0],                   # a resumed run draws the waiting batch again: none is skipped
                                "rng_cuda": torch.cuda.get_rng_state() if device.type == "cuda" else None},
                               st_path)
             D.train()

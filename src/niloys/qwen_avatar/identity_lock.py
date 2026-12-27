@@ -24,7 +24,11 @@ These are TRAINING TARGETS. Nothing is composited while streaming: the live rend
 """
 from __future__ import annotations
 
+import math
+import os
 import threading
+import types
+from pathlib import Path
 
 import numpy as np
 
@@ -36,6 +40,31 @@ LUM = np.array([0.299, 0.587, 0.114], np.float32)
 def _g(x, s):
     import cv2
     return cv2.GaussianBlur(x, (0, 0), s)
+
+
+def _gt(x, s):
+    """_g for a torch batch [N,C,H,W]: cv2.GaussianBlur's own float kernel and border, on the device of x."""
+    import cv2
+    import torch
+    import torch.nn.functional as F
+    k = cv2.getGaussianKernel(int(round(s * 8 + 1)) | 1, s, cv2.CV_32F)
+    k, r, y = torch.from_numpy(k).to(x)[:, 0], len(k) // 2, x.reshape(-1, 1, *x.shape[-2:])
+    y = F.conv2d(F.pad(y, (r, r, 0, 0), mode="reflect"), k.view(1, 1, 1, -1))
+    return F.conv2d(F.pad(y, (0, 0, r, r), mode="reflect"), k.view(1, 1, -1, 1)).reshape(x.shape)
+
+
+def usable_cpus(root: str = "/sys/fs/cgroup") -> int:
+    """CPU cores this process may really use. In a rented container os.cpu_count() counts the whole host; that many threads on a few
+    allowed cores only slow each other down."""
+    n = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    for files in (("cpu.max",), ("cpu/cpu.cfs_quota_us", "cpu/cpu.cfs_period_us")):              # cgroup v2, v1
+        try:
+            quota, period = " ".join((Path(root) / f).read_text() for f in files).split()[:2]
+            if quota not in ("max", "-1"):
+                n = min(n, math.ceil(int(quota) / int(period)))
+        except (OSError, ValueError, ZeroDivisionError):
+            pass
+    return max(1, n)
 
 
 def _ellipse(p, kx, ky, dy=0.0, size=512):
@@ -93,6 +122,7 @@ class IdentityLock:
         self.yy, self.xx = np.mgrid[0:512, 0:512].astype(np.float32)
         self.low = 1.0 / (1.0 + np.exp(-(self.yy - p[33, 1]) / 9.0))                        # 0 above the nose base, 1 below
         self.ring = {k: np.clip(_g(m, 14) - 0.6 * m, 0, 1) for k, m in (("eyes", self.eyes), ("mouth", self.mouth))}
+        self.on = {}                                       # device -> the maps above as tensors (batch)
         self.tls = threading.local()                       # the flow object keeps buffers: one per thread (stage B2 locks frames in parallel)
 
     def _flow(self, a, b):
@@ -137,3 +167,60 @@ class IdentityLock:
             out = out + _g((e - x) * k[..., None], LID_SMOOTH) / (_g(k, LID_SMOOTH) + 0.05)[..., None] * (self.lids * k)[..., None]
         out = out * self.head + self.ref * (1 - self.head)
         return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+
+    def _maps(self, device):
+        import torch
+        if str(device) not in self.on:
+            t = lambda a: torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(device)             # noqa: E731
+            self.on[str(device)] = types.SimpleNamespace(
+                ref=t(self.ref.transpose(2, 0, 1)), head=t(self.head[..., 0]), around=t(self.around), eyes=t(self.eyes), mouth=t(self.mouth),
+                face=t(self.face), lids=t(self.lids), low=t(self.low), xx=t(self.xx), yy=t(self.yy), lum=t(LUM).view(1, 3, 1, 1),
+                ring={k: t(v) for k, v in self.ring.items()})
+        return self.on[str(device)]
+
+    def begin(self, base, expr, upper, eyes, run=map):
+        """__call__ for N frames at once, on the device of the tensors: base, expr, eyes [N,3,512,512] RGB 0..255, upper [N] -> a function
+        that returns the targets, same format. Stage B2 makes 13 targets per training step; __call__ costs 0.17 s of CPU per frame and the
+        GPU waited for it (2026-12-27). Only the optical flow still needs the CPU. `run` (a thread pool's map) starts it on several cores
+        at once, so the GPU can train on something else until the targets are asked for."""
+        import torch
+        M = self._maps(base.device)
+        base8, x8, e8 = (z.float().clamp(0, 255).round().byte() for z in (base, expr, eyes))            # the 8-bit frames __call__ gets
+        y = lambda z: (z * M.lum).sum(1, keepdim=True)                                                  # noqa: E731
+        base, x = base8.float(), x8.float()
+        tint = (((M.ref - base) * M.around).sum((2, 3)) / M.around.sum())[..., None, None]
+
+        def norm(z, s=10.0):
+            m = _gt(z, s)
+            d = _gt((z - m) ** 2, 1.5 * s).clamp_min(1e-6).sqrt()
+            return ((z - m) / (d + 6.0) * 40.0 + 128.0).clamp(0, 255).byte()
+
+        flows = run(lambda p: self._flow(p[0], p[1]), torch.cat([norm(y(x)), norm(y(base + tint))], 1).cpu().numpy())
+        return lambda: self._finish(base8, tint, x8, e8, upper, flows)
+
+    def batch(self, base, expr, upper, eyes, run=map):
+        return self.begin(base, expr, upper, eyes, run)()
+
+    def _finish(self, base8, tint, x8, e8, upper, flows):
+        import torch
+        import torch.nn.functional as F
+        M = self._maps(base8.device)
+        y = lambda z: (z * M.lum).sum(1, keepdim=True)                                                  # noqa: E731
+        b, x, e = base8.float() + tint, x8.float(), e8.float()
+        f = torch.from_numpy(np.stack(list(flows))).to(b.device).permute(0, 3, 1, 2)
+        up = torch.as_tensor(np.asarray(upper, np.float32), device=b.device).view(-1, 1, 1, 1)
+        part = up + (1.0 - up) * M.low
+        f = _gt(f, FLOW_SMOOTH) * part
+        grid = torch.stack([M.xx + f[:, 0], M.yy + f[:, 1]], -1) * (2.0 / 511.0) - 1.0
+        w = F.grid_sample(b, grid, mode="bicubic", padding_mode="border", align_corners=True)
+        yw = y(w)
+        r = torch.log((y(x) + 8.0) / (yw.clamp_min(0) + 8.0))
+        hair = _gt(((_gt(yw, 18) - _gt(yw, 1.5) - 14.0) / 14.0).clamp(0, 1), 2)
+        k = M.face * (1 - torch.maximum(M.eyes, M.mouth)) * (1 - hair) * part
+        out = ((w + 8.0) * torch.exp(((_gt(r, CREASE_LOW) - _gt(r, CREASE_HIGH)) * k).clamp(-0.7, 0.5)) - 8.0).clamp(0, 255)
+        for name, src in (("mouth", x), ("eyes", e)):
+            m, ring = getattr(M, name), M.ring[name]
+            out = out * (1 - m) + (src + (((w - x) * ring).sum((2, 3)) / ring.sum())[..., None, None]) * m
+        k = 1 - M.eyes
+        out = out + _gt((e - x) * k, LID_SMOOTH) / (_gt(k[None, None], LID_SMOOTH) + 0.05) * (M.lids * k)
+        return (out * M.head + M.ref * (1 - M.head) + 0.5).clamp(0, 255).floor()

@@ -390,6 +390,8 @@ way out: it keeps the person but draws sad / angry / disgust too weakly.
   expression has its brows, cheeks and jaw, and gets its furrows, mouth and eyelids. For happy only the lower face may follow the clip.
   Nothing is blended or overlaid while streaming: the live renderer is one network of the same size and speed with one base frame.
 * **05c / B2** always trains on such targets (`--identity_base weights/renderer.ckpt`); a renderer without it counts as stale.
+  The targets are made on the GPU; only the optical flow runs on the CPU, one step ahead, while the GPU trains. (The first version did all of
+  it on the CPU: 0.17 s per frame, 13 frames per step, 0.9 it/s. Same targets, so such a run can be stopped and resumed with this code.)
 * `refit_identity.py` corrects a finished renderer without the dataset and without stage A (also on a CPU, about 60 minutes here).
   **`emotion_models/renderer_emotion_final.pt` was made this way** from the renderer of 2026-12-26; notebook 04 uses it until the renderer
   of `EMOTION_MODELS_REPO` is identity-locked itself. Motion, lip timing, emotion pack and predictor are unchanged.

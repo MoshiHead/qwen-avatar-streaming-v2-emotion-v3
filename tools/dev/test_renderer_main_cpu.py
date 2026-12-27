@@ -203,6 +203,36 @@ check("--identity_base: B2 learns from the identity-locked teacher and runs end 
       rc == 0 and "identity lock ON" in log_i and _seen["base"] == "untouched.ckpt" and _seen["lm"] == (68, 2) and _seen["rendered"] > 80, f"{rc} {_seen.get('rendered')}")
 _il = torch.load(tmp / "o_identity" / "renderer_emotion_final.pt", map_location="cpu", weights_only=False)["emotion_renderer"].get("identity_lock")
 check("... the pack is marked and holds the read-out the video gate needs", _il["tool"] == "stage B2" and len(_il["share"]["w"]) == 32, _il["tool"])
+check("... the log says how long the teacher frames of one step take", "teacher frames of one step take" in log_i)
+# the teacher works one batch ahead (CPU flow while the GPU trains): same batches, and an interrupted run skips none
+_ev = []
+
+
+def stub_ahead(cut):
+    def make(*x, **k):
+        w = stub_identity(*x, **k)
+
+        def begin(m, phase=None):
+            _ev.append("begin")
+            if _ev.count("begin") == cut:
+                raise SystemExit("pod stopped")
+            return lambda: (_ev.append("frames"), w.render(m, phase))[1]
+        w.begin = begin
+        return w
+    return make
+
+
+TR.identity_teacher = stub_ahead(32)
+rc_cut, _ = run(tmp / "o_ahead", "final", 40, tmp / "init_same.pt", _id)
+_first, _ev[:] = list(_ev), []
+TR.identity_teacher = stub_ahead(0)
+rc, log_a = run(tmp / "o_ahead", "final", 40, tmp / "init_same.pt", _id)
+TR.identity_teacher = stub_identity
+_sa, _si = (torch.load(tmp / o / "latest_state.pt", map_location="cpu", weights_only=False) for o in ("o_ahead", "o_identity"))
+check("the next batch is begun before this one is trained on", _first[:5] == ["begin", "frames", "begin", "frames", "begin"], _first[:5])
+check("cut off at step 30 and resumed at 20 = never interrupted, bit for bit",
+      rc_cut == "pod stopped" and rc == 0 and "at step 20" in log_a and _sa["step"] == _si["step"] == 40
+      and all(torch.equal(v, _si["D"][k]) for k, v in _sa["D"].items()) and torch.equal(_sa["rng_torch"], _si["rng_torch"]), f"{rc_cut} / {rc}")
 _ep = torch.load(tmp / "o_identity" / "renderer_emotion_final.pt", map_location="cpu", weights_only=False)
 _ep["emotion_renderer"]["gate_pass"] = True
 torch.save(_ep, tmp / "o_identity" / "renderer_emotion_final.pt")
