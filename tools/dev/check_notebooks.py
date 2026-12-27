@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools" / "dev"))
+from nbparts.nb05c import NB05C                       # noqa: E402
 NAMES = ("05a_emotion_data_and_renderer", "05b_train_emotion_lora", "05c_final_emotion_renderer")
 NB = {k: json.loads((ROOT / "notebooks" / f"{k}.ipynb").read_text(encoding="utf-8")) for k in NAMES}
 errors = []
@@ -186,6 +188,12 @@ checks = [
     ("05a: B1 requires the stage A gate", "--require_gate" in sa and "teacher_gate.json" in sa),
     ("05c B2: live sessions (closed lips, rest, all emotion changes) are in the bank",
      bool(re.search(r"^B2_RUNTIME_SESSIONS\s*=\s*[1-9]", sc, re.M)) and '--runtime_sessions {B2_RUNTIME_SESSIONS} --mimi' in sc),
+    ("05c: the notebook holds exactly the cells of its generator (tools/dev/nbparts; only the project URL may differ)",
+     [re.sub(r'(PROJECT_URL\s*=\s*)"[^"]*"', r"\1", "".join(c["source"]).strip("\n")) for c in NB[NAMES[2]]["cells"]]
+     == [re.sub(r'(PROJECT_URL\s*=\s*)"[^"]*"', r"\1", s.strip("\n")) for _, s in NB05C]),
+    ("05c: B2 and the video gate use identity-locked teacher frames, and the identity gate stops the notebook before the export",
+     sc.count('--identity_base "$W/renderer.ckpt"') == 2 and "-m qwen_avatar.identity_check" in sc and "IDENTITY GATE FAILED" in sc
+     and sc.index("IDENTITY GATE FAILED") < sc.index("shutil.copyfile(FINAL, dst)") and "w600k_r50.onnx" in sc),
     ("05c: B2 requires the stage A and the B1 gates",
      "--require_gate" in sc and "teacher_gate.json" in sc and 'B1 / "gate.json"' in sc),
     ("05b refuses to start without both gates passed", "teacher_gate.json" in sb and "gate FAILED" in sb),

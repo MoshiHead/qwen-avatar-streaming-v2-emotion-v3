@@ -83,7 +83,7 @@ scripts/
   train.sh              adapter training on all GPUs          (torchrun + qwen_avatar.train)
   preview.sh            teacher | adapter MP4s of held-out sessions
   serve.sh              the real-time avatar service for the Qwen assistant (port 8999; AVATAR_EMOTION_* env)
-  prepare_emotion.sh    ref.jpeg, blink_motion.pt, IMTalker renderer.ckpt (+ --landmarks: face-alignment)
+  prepare_emotion.sh    ref.jpeg, blink_motion.pt, IMTalker renderer.ckpt (+ --landmarks: face-alignment, identity-gate model)
   setup_emogen_env.sh   ./env-emogen (Python 3.12, vLLM 0.10.2 or transformers) for the predictor dataset
   train_emotion_predictor.sh  emotion predictor training on all GPUs (torchrun + qwen_avatar.train_emotion_predictor)
   selftest.sh           unit tests + offline-features == runtime-features check
@@ -102,6 +102,7 @@ tools/dev/              notebook generators (edit these, not the .ipynb): make_n
                         make_fast_stream_notebook.py (04, built from 03; NOTE: regenerating 04 with it
                         drops the emotion cells s4-e01..e04 and the emotion config, re-add them),
                         make_emotion_notebooks.py (05, 06), make_predictor_notebooks.py (07, 08)
+emotion_models/         renderer_emotion_final.pt, the emotion renderer with one identity (used by notebook 04)
 integration/qwen_duplex the Qwen assistant files that talk to the avatar service (+ apply script)
 ```
 
@@ -310,8 +311,8 @@ surprise / happy speech really is wider. `test_emotion` 9g is informational for 
 joint target. Run folder `RUN_NAME = "emotion_v6"`; 05b refuses to resume a run without the log line
 `target=joint (QWEN_EMOTION_V6)`.
 
-The dataset contains **one avatar identity**; `weights/ref.jpeg` is that avatar and is the reference of the teacher
-and of both narrow renderers. The motion encoder of the full IMTRenderer stays **frozen** in every stage, so all
+`weights/ref.jpeg` is the avatar and the reference of the teacher and of both narrow renderers. The emotion clips do **not** all show
+that person (earlier versions of this file said so; see "One person in all six emotions" below). The motion encoder of the full IMTRenderer stays **frozen** in every stage, so all
 motion latents, the expression offsets and the LoRA remain valid whatever the renderer stages do.
 
 | stage | notebook | what | gate (must pass before the next step) |
@@ -371,6 +372,45 @@ the emotion pack and the emotion predictor stay. New gates: `blink_closed/...` (
 `rest_lips/...` (closed lips at least as sharp as the renderer it started from). Before training, 05c checks that the full renderer
 itself shuts the eyes in all emotions and stops if not.
 
+**One person in all six emotions (identity lock, 2026-12-27).** Live, an emotion change looked like another face being put over the
+avatar. It was not the switching: the renderer drew what it had been taught. Face recognition (ArcFace, similarity to `ref.jpeg`):
+
+| | neutral | happy | sad | angry | surprise | disgust |
+|---|---|---|---|---|---|---|
+| dataset clips | 0.90 | **0.52** | 0.75 | 0.67 | 0.74 | 0.63 |
+| same live motion, untouched IMTalker renderer | 0.91 | 0.80 | 0.90 | 0.86 | 0.77 | 0.81 |
+| same live motion, renderer of 2026-12-26 | 0.92 | **0.53** | 0.77 | 0.73 | 0.73 | 0.63 |
+
+The happy clips show another man (with the smile removed still 0.48; neutral clips 0.93), and all emotion clips have their own light and
+skin tone. Stage A learns `ref.jpeg + motion -> that frame`, so the motion became a switch for the face, and B1 / B2 copied it. Every gate
+compared the renderer with its own teacher or checked the neutral pose only, so all of them passed. Going back to the untouched renderer is no
+way out: it keeps the person but draws sad / angry / disgust too weakly.
+
+* `identity_lock.py` corrects the **training targets**: the untouched renderer's frame (the person) is moved by a small dense flow to where the
+  expression has its brows, cheeks and jaw, and gets its furrows, mouth and eyelids. For happy only the lower face may follow the clip.
+  Nothing is blended or overlaid while streaming: the live renderer is one network of the same size and speed with one base frame.
+* **05c / B2** always trains on such targets (`--identity_base weights/renderer.ckpt`); a renderer without it counts as stale.
+* `refit_identity.py` corrects a finished renderer without the dataset and without stage A (also on a CPU, about 60 minutes here).
+  **`emotion_models/renderer_emotion_final.pt` was made this way** from the renderer of 2026-12-26; notebook 04 uses it until the renderer
+  of `EMOTION_MODELS_REPO` is identity-locked itself. Motion, lip timing, emotion pack and predictor are unchanged.
+* `identity_check.py` is the new gate (05c, before the export): it fails if an emotion shows another face or another skin colour.
+
+| live engine, same motion | neutral | happy | sad | angry | surprise | disgust |
+|---|---|---|---|---|---|---|
+| face vs `ref.jpeg`: untouched renderer | 0.96 | 0.82 | 0.92 | 0.86 | 0.78 | 0.82 |
+| 2026-12-26 renderer | 0.95 | 0.54 | 0.78 | 0.72 | 0.73 | 0.66 |
+| **identity-locked** | 0.95 | 0.72 | 0.78 | 0.74 | 0.72 | 0.69 |
+| skin colour / light shift: 2026-12-26 renderer | 2.0 | 6.8 | 5.7 | 4.0 | 5.1 | 4.7 |
+| **identity-locked** (limit 3.5) | 0.8 | 0.9 | 1.9 | 2.2 | 2.0 | 2.3 |
+
+A strong expression alone lowers the face value a little (see the untouched renderer). In an 87 s conversation with 11 automatic
+emotion changes the skin changes 5.0 instead of 7.8 grey levels per change. Lip movement, blinks and flicker stay as they were, eyes and
+mouth keep their sharpness within 5 %, skin texture is up to 8 % softer.
+
+Recordings: `output_log/streaming_recorded_videos_v2/` (`before_after/` = old | new with identical motion and audio).
+The face-recognition model (InsightFace `w600k_r50`) has a **non-commercial research licence**. It only measures; no trained or streamed
+file contains it. Without it (`--face_id ""`) the gate still judges the skin look.
+
 **Lips in silence (live service, 2026-12-26).** With an emotion pack the lips started to move by themselves in long pauses: the
 student remembers 10.24 s, the emotion clips are all speech, and a memory full of silence was never trained. The service now
 freezes the student's state after `--idle_hold_s` (`AVATAR_IDLE_HOLD_S`, default 1 s, 0 = off) of silence; blinks go on. No
@@ -400,6 +440,7 @@ step, bank hash — a changed bank refuses to resume); the LoRA from its own che
 `test_renderer_train_cpu.py` (sampler, temporal loss, evaluator, prerequisites), `test_renderer_bank_cpu.py` (bank ==
 the live runtime path), `test_renderer_main_cpu.py` (whole `main()` incl. gating, exit codes, resume),
 `test_live_look_cpu.py` (blinks, live motions in the bank, their gates), `node tools/dev/test_player_page.js` (no frame is lost in the browser),
+`test_identity_lock_cpu.py` (one person in all emotions: targets, re-fit, gate, notebook 04's choice),
 `test_renderer_detail_cpu.py` (detail branch, loss map, 512-px detail check), `test_b2_start_cell_cpu.py` (05c start cell),
 `check_notebooks.py` (the three notebooks: syntax, names, flags, cross-notebook paths and requirements),
 `test_stage_analysis_cpu.py` (stage-test metrics, issue detection, report), `test_stage_videos_cpu.py` (stage-test generation for

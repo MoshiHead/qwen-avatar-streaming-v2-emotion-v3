@@ -20,7 +20,7 @@ if _val:
 wav_args = " ".join(f"--wav {shlex.quote(str(w))}" for w in WAVS)
 rc, out = psh(f'"$PY" -m qwen_avatar.renderer_videos --base {shlex.quote(str(ADAPTER))} --emotion {shlex.quote(str(PACK))} '
               f'--teacher {shlex.quote(str(FT_CKPT))} --orig "$W/renderer_narrow.pt" --final {shlex.quote(str(FINAL))} '
-              f'--ref "$W/ref.jpeg" --blink "$W/blink_motion.pt" --mimi "$W/mimi.safetensors" {wav_args} '
+              f'--identity_base "$W/renderer.ckpt" --ref "$W/ref.jpeg" --blink "$W/blink_motion.pt" --mimi "$W/mimi.safetensors" {wav_args} '
               f'--out {shlex.quote(str(VID))} --seconds {VIDEO_SECONDS}'
               + (f" --cfg {VIDEO_CFG}" if VIDEO_CFG else "") + (" --no_gate_exit --allow_ungated" if SMOKE_TEST else ""),
               check=False)
@@ -49,4 +49,31 @@ if rc != 0 or not (_vg and _vg.get("pass")):
              "(failing checks and causes printed above). Do not export or deploy it.")
 else:
     ok("Video gate passed on every clip: the final narrow renderer reproduces the teacher's expressions on the LoRA output.")
+'''
+
+IDENTITY_MD = r'''
+## Identity gate · one person in all six emotions
+The emotion clips of the dataset do not all show the avatar: with the smile removed, the happy clips are another man (face-recognition
+similarity to `ref.jpeg` 0.48, neutral clips 0.93). Stage A learns those faces, and up to 2026-12-26 the final renderer copied them, so an
+emotion change looked like a face swap. B2 now locks every teacher frame to `ref.jpeg` (`qwen_avatar/identity_lock.py`), and this gate proves it
+on the **live engine's** motion: per emotion the face similarity and the skin colour / light against the untouched IMTalker renderer.
+'''
+
+IDENTITY = r'''
+header("Identity gate: do all six emotions show the same person?")
+IDC = WORK / "identity_check"
+rc, out = psh(f'"$PY" -u -m qwen_avatar.identity_check --renderer {shlex.quote(str(FINAL))} --base "$W/renderer.ckpt" --ref "$W/ref.jpeg" '
+              f'--student {shlex.quote(str(ADAPTER))} --emotion_pack {shlex.quote(str(PACK))} --mimi "$W/mimi.safetensors" '
+              f'--face_id "$W/w600k_r50.onnx" --wav {shlex.quote(str(TEST))} --out {shlex.quote(str(IDC))} --device cuda'
+              + (" --no_gate_exit" if SMOKE_TEST else ""), check=False)
+print("top row: untouched IMTalker renderer (always the right person) | bottom row: the final renderer, same motion")
+show_image(IDC / "identity_check.png", width=1000)
+_ig = show_gate(IDC / "identity_gate.json", "Identity gate")
+if rc != 0 or not (_ig and _ig.get("pass")):
+    if SMOKE_TEST:
+        warn("SMOKE: the identity gate did not pass (200 steps are not enough).")
+    else:
+        fail("IDENTITY GATE FAILED: at least one emotion is drawn with another face. Do not export or deploy this renderer.")
+else:
+    ok("Identity gate passed: one person in all six emotions.")
 '''

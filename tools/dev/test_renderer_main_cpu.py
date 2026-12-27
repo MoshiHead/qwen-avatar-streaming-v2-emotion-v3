@@ -185,6 +185,36 @@ rc, log_e = run(tmp / "o_detail", "final", 60, tmp / "init_same.pt", _new)
 check("... an interrupted run resumes with the branch", rc == 0 and "at step 40" in log_e and "step 60/60" in log_e, str(rc))
 rc, log_f = run(tmp / "o_detail", "final", 60, tmp / "init_same.pt", ["--no_gate_exit", "--check_current"])
 check("--check_current: a renderer of another recipe (map / branch) is STALE", rc == 5, str(rc))
+# ---- 6c. one identity (--identity_base): the teacher is wrapped, the pack says so, and a renderer without it is stale
+_seen = {}
+
+
+def stub_identity(teacher, base_ckpt, ref_path, lm, share, device, imtalker_dir=None):
+    _seen.update(base=base_ckpt, share=share, lm=np.shape(lm), rendered=0)
+    w = types.SimpleNamespace(**vars(teacher))
+    w.render = lambda m, phase=None: (_seen.update(rendered=_seen["rendered"] + len(m)), teacher.render(m, phase) * 0.9)[1]
+    return w
+
+
+TR.identity_teacher = stub_identity
+_id = [*_new, "--identity_base", "untouched.ckpt"]
+rc, log_i = run(tmp / "o_identity", "final", 40, tmp / "init_same.pt", _id)
+check("--identity_base: B2 learns from the identity-locked teacher and runs end to end",
+      rc == 0 and "identity lock ON" in log_i and _seen["base"] == "untouched.ckpt" and _seen["lm"] == (68, 2) and _seen["rendered"] > 80, f"{rc} {_seen.get('rendered')}")
+_il = torch.load(tmp / "o_identity" / "renderer_emotion_final.pt", map_location="cpu", weights_only=False)["emotion_renderer"].get("identity_lock")
+check("... the pack is marked and holds the read-out the video gate needs", _il["tool"] == "stage B2" and len(_il["share"]["w"]) == 32, _il["tool"])
+_ep = torch.load(tmp / "o_identity" / "renderer_emotion_final.pt", map_location="cpu", weights_only=False)
+_ep["emotion_renderer"]["gate_pass"] = True
+torch.save(_ep, tmp / "o_identity" / "renderer_emotion_final.pt")
+rc1, _ = run(tmp / "o_identity", "final", 40, tmp / "init_same.pt", [*_id, "--check_current"])
+rc2, _ = run(tmp / "o_identity", "final", 40, tmp / "init_same.pt", [*_new, "--check_current"])
+_ed = torch.load(tmp / "o_detail" / "renderer_emotion_final.pt", map_location="cpu", weights_only=False)
+_ed["emotion_renderer"]["gate_pass"] = True
+torch.save(_ed, tmp / "o_detail" / "renderer_emotion_final.pt")
+rc3, _ = run(tmp / "o_detail", "final", 60, tmp / "init_same.pt", [*_id, "--check_current"])
+check("... it is current for the same command, and a renderer with six faces is STALE for the new one", (rc1, rc2, rc3) == (0, 5, 5), f"{rc1} {rc2} {rc3}")
+rc, _ = run(tmp / "o_id_early", "early", 20, tmp / "init_same.pt", ["--identity_base", "untouched.ckpt"])
+check("... and it belongs to the final stage only", isinstance(rc, str) and "final" in rc, str(rc)[:80])
 TR.face_mask = stub_face_mask
 rc, log_g = run(tmp / "o_nolm", "final", 20, tmp / "init_same.pt", _new)
 check("the balanced map without face landmarks stops at once instead of training on a wrong map", "landmarks" in str(rc), str(rc)[:90])

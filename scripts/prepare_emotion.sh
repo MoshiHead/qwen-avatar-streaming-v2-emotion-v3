@@ -3,7 +3,7 @@
 #   weights/ref.jpeg          the avatar image            (niloy629/personaplex-parallel-depformer, sha256-checked)
 #   weights/blink_motion.pt   the 367-frame blink latents (same repo, sha256-checked)
 #   weights/renderer.ckpt     IMTalker's full renderer = the distillation TEACHER (cbsjtu01/IMTalker)
-# and, with --landmarks, face-alignment (68-pt landmarks for the eye / mouth / brow loss masks of the
+# and, with --landmarks, the identity gate's face-recognition model + onnxruntime, and face-alignment (68-pt landmarks for the eye / mouth / brow loss masks of the
 # PersonaPlex renderer fine-tune; without it the trainer falls back to a data-driven face mask).
 # Public downloads, no token. Existing files are kept. Run scripts/prepare_student.sh first.
 #
@@ -68,5 +68,21 @@ if [ "${1:-}" = "--landmarks" ]; then
     "$PY" -c 'import face_alignment; print("    face-alignment", face_alignment.__version__)' \
       || die "face-alignment does not import"
   fi
+  # identity gate (qwen_avatar.identity_check): measures that all six emotions show the same person. InsightFace buffalo_l /
+  # w600k_r50, non-commercial research licence: used for measuring only, never part of a trained or streamed model.
+  "$PY" -c 'import onnxruntime' 2>/dev/null || "$PY" -m pip install -q --no-deps onnxruntime==1.20.1 || die "onnxruntime install failed"
+  "$PY" - "$W" <<'PYEOF' || die "face-recognition model download failed"
+import hashlib, os, shutil, sys
+from huggingface_hub import hf_hub_download
+WANT = "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43"
+dst = os.path.join(sys.argv[1], "w600k_r50.onnx")
+sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+if not (os.path.exists(dst) and sha(dst) == WANT):
+    src = hf_hub_download("public-data/insightface", "models/buffalo_l/w600k_r50.onnx", token=False)
+    if sha(src) != WANT:
+        raise SystemExit("hash mismatch for w600k_r50.onnx")
+    shutil.copyfile(src, dst)
+print("    w600k_r50.onnx (identity gate) sha256 OK")
+PYEOF
 fi
 echo "EMOTION ASSETS READY in $W"

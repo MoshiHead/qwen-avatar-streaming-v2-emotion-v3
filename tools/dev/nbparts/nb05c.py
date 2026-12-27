@@ -4,7 +4,7 @@ from .nb05a import GATE_CELL
 from .nb05b import repl as _unused  # noqa: F401
 from .nb05c_b2 import B2_MD, B2_START, B2_WAIT
 from .nb05c_cfg import CFG_C, INTRO_C, LOCATE_C
-from .nb05c_videos import VIDEOS
+from .nb05c_videos import IDENTITY, IDENTITY_MD, VIDEOS
 from .shared import COMMON_HELPERS, ENV_CELL, GPU_CELL, PROJECT_CELL, WEIGHTS_CELL
 from .stage_tests import build_cell
 
@@ -32,13 +32,14 @@ NEED_C += ["scripts/env.sh", "scripts/setup_env.sh", "scripts/prepare_student.sh
           "src/niloys/qwen_avatar/emotion_preview.py", "src/niloys/qwen_avatar/train_emotion_renderer.py",
           "src/niloys/qwen_avatar/renderer_gate.py", "src/niloys/qwen_avatar/renderer_regions.py",
           "src/niloys/qwen_avatar/renderer_videos.py",
+          "src/niloys/qwen_avatar/identity_lock.py", "src/niloys/qwen_avatar/identity_check.py",
           "src/niloys/qwen_avatar/pack_defaults.py",
           "src/niloys/qwen_avatar/service.py", "src/niloys/qwen_avatar/check_service.py",
           "src/niloys/qwen_avatar/engine.py", "src/niloys/student/model.py", "src/niloys/student/renderer.py",
           "src/imtalker/renderer/train_renderer_avatar.py", "src/imtalker/renderer/models.py",
           "src/imtalker/renderer/vgg19_mask.py", "tools/test_question.wav"]
 
-ASSETS_C = r'''for f in ("ref.jpeg", "blink_motion.pt", "renderer.ckpt"):
+ASSETS_C = r'''for f in ("ref.jpeg", "blink_motion.pt", "renderer.ckpt", "w600k_r50.onnx"):
     if not (PROJECT / "weights" / f).exists():
         psh("bash scripts/prepare_emotion.sh --landmarks", quiet=True)
         break
@@ -121,4 +122,5 @@ NB05C = [("markdown", INTRO_C), ("markdown", "## 0 · Configuration"), ("code", 
          ("markdown", B2_MD), ("code", B2_START), ("code", B2_WAIT),
          ("markdown", TEST_MD_C), ("code", build_cell("05c")),
          ("markdown", "## Final validation · six-emotion comparison videos (same audio)"), ("code", VIDEOS),
+         ("markdown", IDENTITY_MD), ("code", IDENTITY),
          ("markdown", "## Speed + live service check"), SERVICE, ("markdown", "## Export"), ("code", EXPORT)]

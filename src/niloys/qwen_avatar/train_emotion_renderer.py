@@ -254,6 +254,64 @@ class Teacher:
         return (img + self.tone).clamp(0, 1)
 
 
+class IdentityTeacher:
+    """A stage A teacher whose frames show ONE person (identity_lock.py). Stage A learned the emotion clips, and those do not all show the
+    avatar (happy is another man); without this the narrow renderer copies those faces and an emotion change looks like a face swap.
+    Everything except render() is the wrapped teacher's."""
+
+    def __init__(self, teacher, base, lock, share: dict, workers: int = 0):
+        """base: Teacher of the UNTOUCHED renderer (no blinks, tone_fix); lock: IdentityLock; share: identity_lock.fit_share."""
+        from concurrent.futures import ThreadPoolExecutor
+        self.teacher, self.base, self.lock, self.share = teacher, base, lock, share
+        self.pool = ThreadPoolExecutor(workers or max(1, min(12, (os.cpu_count() or 2) - 1)))
+        self.active = set(int(i) for i in (getattr(teacher, "blink_active", None) or []))
+
+    def __getattr__(self, name):                             # only called for names this class does not have
+        if name in ("teacher", "__setstate__"):
+            raise AttributeError(name)
+        return getattr(self.teacher, name)
+
+    @torch.no_grad()
+    def render(self, motion, phase=None):
+        from qwen_avatar.identity_lock import upper_of
+        t = self.teacher
+        m = motion.to(t.device, torch.float32)
+        e = t.render(m, phase)
+        x = e
+        if phase is not None and self.active:                # the flow is measured with open eyes: a moving lid is no expression
+            shut = torch.tensor([int(p) % t.blink_len in self.active for p in phase], device=e.device)
+            if bool(shut.any()):
+                x = e.clone()
+                x[shut] = t.render(m[shut.to(m.device)]).to(e)
+        u8 = lambda z: (z.float().clamp(0, 1) * 255).round().byte().permute(0, 2, 3, 1).cpu().numpy()      # noqa: E731
+        up = upper_of(m.cpu().numpy(), self.share)
+        out = list(self.pool.map(lambda a: self.lock(a[0], a[1], float(a[2]), a[3]), zip(u8(self.base.render(m)), u8(x), up, u8(e))))
+        return torch.from_numpy(np.stack(out)).to(t.device).permute(0, 3, 1, 2).float() / 255.0
+
+
+def identity_teacher(teacher, base_ckpt, ref_path, lm, share, device, imtalker_dir=_IMT):
+    from qwen_avatar.identity_lock import IdentityLock
+    base = Teacher(base_ckpt, ref_path, None, device, imtalker_dir, "none", tone_fix=True)
+    ref_u8 = (teacher.ref[0].permute(1, 2, 0).cpu().numpy() * 255).round().astype(np.uint8)
+    return IdentityTeacher(teacher, base, IdentityLock(ref_u8, lm), share)
+
+
+def bank_share(bank, n_max: int = 20000, seed: int = 0) -> dict:
+    """fit_share on the bank's own labelled motions: real clips, LoRA output, original adapter (never fades)."""
+    from qwen_avatar.identity_lock import fit_share
+    M, y = [], []
+    for c in (0, 1, 2):
+        for m, e, v in zip(bank["seqs"][c]["m"], bank["seqs"][c]["emo"], bank["seqs"][c]["val"]):
+            if not v:
+                M.append(m)
+                y += [float(e == 1)] * m.shape[0]
+    M, y = torch.cat(M).numpy(), np.array(y)
+    if not 0 < y.sum() < len(y):
+        raise SystemExit("identity lock: the bank needs happy and other motions")
+    i = np.random.default_rng(seed).permutation(len(y))[:n_max]
+    return fit_share(M[i], y[i])
+
+
 # ---------------------------------------------------------------- face regions (PersonaPlex mask)
 
 def _down_bool(m):
@@ -332,6 +390,8 @@ def bank_hash(args, stage):
                 h.update(Path(f).read_bytes())
             h.update(f"runtime={getattr(args, 'runtime_sessions', 0)};cats={getattr(args, 'cat_weights', None)};pb={getattr(args, 'p_blink', None)};lips={lip_rest.TARGET};"
                      f"fade={engine.AudioMotionEngine.FADE_FRAMES};".encode())
+        if getattr(args, "identity_base", ""):               # one identity (2026-12-27): a renderer without it is stale
+            h.update(b"identity_lock=1;")
     h.update(stage.encode())
     for f in (args.base, args.emotion_pack if stage == "final" else ""):
         if f:
@@ -953,6 +1013,8 @@ def parse_args(argv=None):
     ap.add_argument("--teacher_tone_fix", type=int, default=1,
                     help="1 = remove the stage A teacher's global colour drift of ref.jpeg (constant per-channel offset on "
                          "every teacher frame) so the students keep the avatar's colours like the original narrow renderer")
+    ap.add_argument("--identity_base", default="", help="the UNTOUCHED IMTalker renderer (weights/renderer.ckpt): every teacher frame is "
+                    "identity-locked to ref.jpeg (identity_lock.py), so all emotions show one person. Final stage; 05c always sets it")
     ap.add_argument("--require_gate", default="", help="comma list of gate jsons that must have passed")
     ap.add_argument("--imtalker_dir", default=str(_IMT))
     ap.add_argument("--out", required=True)
@@ -1014,6 +1076,8 @@ def parse_args(argv=None):
         raise SystemExit("--stage final needs --emotion_pack (the trained LoRA)")
     if a.stage == "final" and a.runtime_sessions > 0 and not a.mimi:
         raise SystemExit("--runtime_sessions needs --mimi (weights/mimi.safetensors)")
+    if a.identity_base and a.stage != "final":
+        raise SystemExit("--identity_base belongs to --stage final (B1 is only the start of B2)")
     if not a.cat_weights:
         a.cat_weights = STAGE_WEIGHTS[a.stage]
     return a
@@ -1148,6 +1212,13 @@ def main(argv=None):
     eye_thr = 0.0
     if getattr(teacher, "eye", None) is not None:
         eye_thr = calibrate_eyes(teacher, bank, log)
+    share = None
+    if a.identity_base:
+        if ref_lm is None:
+            raise SystemExit("--identity_base needs the face landmarks of ref.jpeg (face_alignment)")
+        share = bank_share(bank)
+        teacher = identity_teacher(teacher, a.identity_base, a.ref, ref_lm, share, device, a.imtalker_dir)
+        log("identity lock ON: every teacher frame keeps the face of ref.jpeg; only the expression comes from stage A")
     guard = (bank["range_lo"], bank["range_hi"])
     log(f"range guard (raw motion, train range + 10 %): |lo| max {float(guard[0].abs().max()):.1f}, "
         f"hi max {float(guard[1].max()):.1f}")
@@ -1275,7 +1346,8 @@ def main(argv=None):
                                        "emotion_pack": str(a.emotion_pack), "bank": want, "loss_map": a.loss_map,
                                        "detail": m.get("detail"), "gate_pass": g["pass"],
                                        "score": score, "ref_landmarks": ref_lm, "frozen": list(FROZEN),
-                                       "range_guard": [guard[0].tolist(), guard[1].tolist()]}}
+                                       "range_guard": [guard[0].tolist(), guard[1].tolist()],
+                                       **({"identity_lock": {"tool": "stage B2", "share": share}} if share else {})}}
             atomic_torch_save(pk, out / "packs" / f"step{step:06d}.pt")
             atomic_torch_save(pk, out / "last.pt")
             if g["pass"] and (best_pass is None or score > best_pass["score"]):

@@ -84,9 +84,14 @@ eyes, blinks, shut eyes and closed lips (`rest`). The line `INIT detail match �
 must climb above it and `eye still visible in a blink` for surprise must fall below 15 % within the first 4000 steps; if they do
 not, interrupt the run and send the log.**
 
+**One person (2026-12-27).** The emotion clips do not all show the avatar (the happy clips are another man), and stage A learned those
+faces, so an emotion change looked like a face swap. B2 therefore trains on **identity-locked** teacher frames
+(`qwen_avatar/identity_lock.py`): the untouched IMTalker renderer supplies the person, stage A supplies the expression. The start is the
+newest finished renderer that is not locked yet. Locking runs on the CPU, so B2 steps take longer than before.
+
 **Gates.** B2 gate (every evaluation; no renderer is written unless one passes) → **video gate** on the rendered
 comparison videos (same audio, same motion): expression transfer / shape per region vs the teacher, teacher visibility,
-spikes / flicker / energy, neutral quality. A failed gate stops the notebook and names the actual cause.
+spikes / flicker / energy, neutral quality → **identity gate**: all six emotions show the person of `ref.jpeg`. A failed gate stops the notebook and names the actual cause.
 
 **Deliverables.** `export/renderer_emotion_final.pt` (+ `.json`), `videos/*_<emotion>_teacher_original_final.mp4`
 (three panels: full teacher renderer | original narrow | **final narrow**, same audio), contact sheets, gate reports.

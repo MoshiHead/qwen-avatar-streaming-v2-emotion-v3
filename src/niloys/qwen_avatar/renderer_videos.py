@@ -132,6 +132,8 @@ def main():
     ap.add_argument("--base", required=True)
     ap.add_argument("--emotion", required=True, help="the trained emotion pack (emotion_adapter.pt)")
     ap.add_argument("--teacher", required=True, help="stage A fine-tuned IMTRenderer (renderer_avatar_ft.ckpt)")
+    ap.add_argument("--identity_base", default="", help="weights/renderer.ckpt: needed for an identity-locked final renderer, whose "
+                    "teacher frames were locked to ref.jpeg (the plain stage A teacher shows other faces)")
     ap.add_argument("--orig", required=True, help="weights/renderer_narrow.pt")
     ap.add_argument("--final", required=True, help="renderer_emotion_final.pt")
     ap.add_argument("--ref", required=True)
@@ -176,6 +178,13 @@ def main():
                       tone_fix=bool(er.get("teacher_tone_fix", False)))      # the same teacher the students were gated on
     if teacher.eye is not None and er.get("blink"):
         teacher.eye.target, teacher.eye.floor = float(er["blink"]["target"]), float(er["blink"]["floor"])
+    il = er.get("identity_lock")
+    if il:
+        if not (a.identity_base and il.get("share")):
+            raise SystemExit(f"{a.final} is identity-locked: pass --identity_base weights/renderer.ckpt, or it would be judged against the "
+                             "faces it was corrected away from")
+        from qwen_avatar.train_emotion_renderer import identity_teacher
+        teacher = identity_teacher(teacher, a.identity_base, a.ref, er["ref_landmarks"], il["share"], dev, a.imtalker_dir)
     blink = int(getattr(D_fin.cfg, "blink_len", 0) or 0)
     print(f"[videos] cfg {cfg:g} offset {off:g} gain {gain:g} | teacher {Path(a.teacher).name} | original "
           f"{Path(a.orig).name} | final {Path(a.final).name} (step {fin_pack.get('step')})", flush=True)

@@ -16,14 +16,17 @@ if B2_START_RENDERER and not Path(B2_START_RENDERER).exists():
     fail(f"B2_START_RENDERER does not exist: {B2_START_RENDERER}")
 if B2_START_RENDERER or B2_RESUME_FROM_PREVIOUS:
     # The finished renderer of the previous recipe already draws all emotions sharply: refining it is a shorter way than starting at B1
-    # again. It is copied once, because renderer_final/ and export/ are overwritten by this run.
-    _keep = B1 / "renderer_v8_start.pt"
+    # again. It is copied once, because renderer_final/ and export/ are overwritten by this run. "Previous" = finished, but not
+    # from an identity-locked B2 run: it still draws the other faces of the emotion clips (happy = another man), which this run
+    # removes, or it was corrected by qwen_avatar.refit_identity (the best start).
+    _keep = B1 / "renderer_previous_start.pt"
     _cand = [Path(B2_START_RENDERER)] if B2_START_RENDERER else [B2 / "renderer_emotion_final.pt", WORK / "export" / "renderer_emotion_final.pt"]
     for _c in _cand:
         if _keep.exists() or not _c.exists():
             continue
         _rc_old, _o = psh('"$PY" -c "import torch,sys; e=torch.load(sys.argv[1],map_location=\'cpu\',weights_only=False).get(\'emotion_renderer\') or {}; '
-                          'print(\'START\' if e.get(\'gate_pass\') and e.get(\'stage\')==\'final\' and e.get(\'blink_mode\')!=\'motion\' else \'OTHER\')" '
+                          't=(e.get(\'identity_lock\') or {}).get(\'tool\'); '
+                          'print(\'START\' if e.get(\'stage\')==\'final\' and (t==\'refit_identity\' or (e.get(\'gate_pass\') and not t)) else \'OTHER\')" '
                           + shlex.quote(str(_c)), quiet=True, check=False)
         if _rc_old == 0 and "START" in _o:
             shutil.copyfile(_c, _keep)
@@ -38,6 +41,7 @@ B2_ARGS = (f'--stage final --emotion_data {shlex.quote(str(DATA))} '
            f'--base {shlex.quote(str(ADAPTER))} --emotion_pack {shlex.quote(str(PACK))} '
            f'--orig "$W/renderer_narrow.pt" --init {shlex.quote(str(B2_INIT))} --teacher {shlex.quote(str(FT_CKPT))} '
            f'--ref "$W/ref.jpeg" --blink "$W/blink_motion.pt" --blink_mode {BLINK_MODE} '
+           f'--identity_base "$W/renderer.ckpt" '
            f'--require_gate {shlex.quote(str(FT_EXP / "teacher_gate.json"))},{shlex.quote(str(B1 / "gate.json"))} '
            f'--out {shlex.quote(str(B2))} --steps {B2_STEPS} --warmup {B2_WARMUP} --batch {B2_BATCH} --lr {B2_LR} '
            f'--eval_every {B2_EVAL_EVERY} --gen_clips {B2_GEN_CLIPS} --gen_cfgs {B2_GEN_CFGS} --n_trans {B2_TRANS} '
